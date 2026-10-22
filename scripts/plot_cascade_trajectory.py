@@ -191,7 +191,51 @@ def load_frames(args):
     return frames
 
 
-def plot_limits(frames, full_box):
+def read_pka_position(path, pka_id):
+    """Read the PKA's Cartesian position from the first initial-state dump frame.
+
+    Only id/x/y/z are required. The supplied file must use the trajectory's
+    coordinate system; a defect-analysis reference lattice may use another box.
+    """
+    with open_text(path) as handle:
+        for line in handle:
+            if line.startswith("ITEM: ATOMS "):
+                columns = line.split()[2:]
+                break
+        else:
+            raise ValueError("PKA initial dump has no ATOMS header")
+        try:
+            id_index = columns.index("id")
+            xyz_indices = [columns.index(axis) for axis in ("x", "y", "z")]
+        except ValueError as exc:
+            raise ValueError("PKA initial dump must contain id x y z") from exc
+        for line in handle:
+            if line.startswith("ITEM:"):
+                break
+            if not line.strip():
+                continue
+            fields = line.split()
+            try:
+                if int(fields[id_index]) != pka_id:
+                    continue
+                position = tuple(float(fields[index]) for index in xyz_indices)
+            except (ValueError, IndexError) as exc:
+                raise ValueError("invalid atom row in PKA initial dump") from exc
+            if not all(math.isfinite(value) for value in position):
+                raise ValueError("PKA position must be finite")
+            return position
+    raise ValueError("PKA atom {} is absent from the first initial-state frame".format(pka_id))
+
+
+def resolve_pka_position(args):
+    if args.pka_initial_dump is not None:
+        args.pka_position = read_pka_position(args.pka_initial_dump, args.pka_id)
+        print("PKA {} initial position (Å): {} from {}".format(
+            args.pka_id, args.pka_position, args.pka_initial_dump), file=sys.stderr)
+    return args.pka_position
+
+
+def plot_limits(frames, full_box, pka_position=None):
     arrays = [f.bounds if full_box else f.positions for f in frames
               if full_box or len(f.positions)]
     if full_box:
@@ -200,6 +244,9 @@ def plot_limits(frames, full_box):
     else:
         lower = np.min([p.min(axis=0) for p in arrays], axis=0)
         upper = np.max([p.max(axis=0) for p in arrays], axis=0)
+    if pka_position is not None:
+        lower = np.minimum(lower, pka_position)
+        upper = np.maximum(upper, pka_position)
     center = (lower + upper) / 2
     half_width = max(float(np.max(upper - lower)) * 0.55, 1.0)
     return center - half_width, center + half_width
@@ -219,6 +266,14 @@ def make_axes(args, limits, subtitle):
     ax.set_zlim(limits[0][2], limits[1][2])
     ax.set_box_aspect((1, 1, 1))
     ax.view_init(elev=args.elev, azim=args.azim)
+    if args.pka_position is not None:
+        x, y, z = args.pka_position
+        # A Line3D marker projects with the camera but stays visible above the
+        # scatter collections, even in dense clouds or empty energetic frames.
+        ax.plot([x], [y], [z], linestyle="None", marker="*", markersize=12,
+                color="#d62728", markeredgecolor="white", markeredgewidth=0.8,
+                zorder=20, label="PKA origin")
+        ax.legend(loc="upper right", framealpha=0.9)
     ax.set_title("{}\n{}".format(args.title, subtitle), pad=20)
     fig.subplots_adjust(left=0.02, right=0.87, bottom=0.12, top=0.90)
     return fig, ax
@@ -230,18 +285,38 @@ def render_static(frames, args, limits, path):
 
     fig, ax = make_axes(args, limits, "Time exposure · $E_\\mathrm{kin} > %g$ eV" % args.threshold_ev)
     positions = np.concatenate([f.positions for f in frames])
-    times = np.concatenate([np.full(len(f.energies), f.time) for f in frames])
-    low = args.time_min_ps
-    high = args.time_max_ps if args.time_max_ps is not None else frames[-1].time
+    times = np.concatenate([np.full(len(f.energies), f.time * 1000) for f in frames])
+    low = args.time_min_ps * 1000
+    high = (args.time_max_ps if args.time_max_ps is not None else frames[-1].time) * 1000
     norm = Normalize(vmin=low, vmax=high if high > low else low + 1e-6)
     points = ax.scatter(*positions.T, c=times, cmap=args.time_cmap, norm=norm,
                         s=args.point_size, alpha=args.alpha, linewidths=0,
                         depthshade=False, rasterized=True)
-    fig.colorbar(points, ax=ax, shrink=0.68, pad=0.08, label="MD time (ps)")
-    fig.text(0.5, 0.04, "Saved displaced atoms only · one point per qualifying atom per saved frame",
-             ha="center", fontsize=9)
+    fig.colorbar(points, ax=ax, shrink=0.68, pad=0.08, label="MD time (fs)")
     fig.savefig(str(path), dpi=args.dpi)
     plt.close(fig)
+
+
+def animation_timeline(frames, args):
+    """Return movie-clock times and indices into saved frames.
+
+    Physical playback samples an evenly spaced MD clock. Each movie frame
+    uses the latest saved snapshot at or before that clock time (zero-order
+    hold), without interpolating atoms whose membership can change. A final
+    snapshot can be held through an explicitly requested time limit.
+    """
+    saved_times = np.asarray([frame.time for frame in frames])
+    if args.playback == "frames":
+        return saved_times, np.arange(len(frames))
+    start = saved_times[0]
+    end = args.time_max_ps if args.time_max_ps is not None else saved_times[-1]
+    interval = args.ps_per_second / args.fps
+    # Include a tick exactly on the end, allowing for floating-point rounding.
+    intervals = np.nextafter((end - start) / interval, np.inf)
+    count = int(math.floor(intervals)) + 1
+    clock_times = np.minimum(start + np.arange(count) * interval, end)
+    indices = np.searchsorted(saved_times, clock_times, side="right") - 1
+    return clock_times, indices
 
 
 def render_animation(frames, args, limits, path):
@@ -250,6 +325,13 @@ def render_animation(frames, args, limits, path):
     from matplotlib import animation
     from matplotlib.colors import LogNorm
 
+    clock_times, source_indices = animation_timeline(frames, args)
+    movie_count = len(clock_times)
+    if args.playback == "physical":
+        print("Physical playback: {} movie frames at {:g} fps; {:g} ps per video second "
+              "({:g} ps per movie frame)".format(
+                  movie_count, args.fps, args.ps_per_second, args.ps_per_second / args.fps),
+              file=sys.stderr)
     if args.ffmpeg:
         mpl.rcParams["animation.ffmpeg_path"] = str(args.ffmpeg)
     if path.suffix == ".mp4":
@@ -275,23 +357,28 @@ def render_animation(frames, args, limits, path):
     extend = {(False, False): "neither", (True, False): "min",
               (False, True): "max", (True, True): "both"}[(vmin > minimum, vmax < maximum)]
     fig.colorbar(scale, ax=ax, shrink=0.68, pad=0.08,
-                 label="Kinetic energy (eV; log scale)", extend=extend)
-    status = fig.text(0.5, 0.095, "", ha="center", fontsize=11)
-    fig.text(0.5, 0.04, "Saved displaced atoms only · constant playback rate per saved frame",
-             ha="center", fontsize=9)
+                 label="Kinetic energy (eV)", extend=extend)
+    # Fixed decimal precision, padding and monospaced digits keep the label
+    # width constant even as time crosses powers of ten.
+    time_width = len("{:.1f}".format(float(np.max(clock_times)) * 1000))
+    status = fig.text(0.5, 0.095, "", ha="center", fontsize=11, fontfamily="monospace")
     try:
         with writer.saving(fig, str(path), args.dpi):
-            for index, frame in enumerate(frames):
+            for index, (clock_time, source_index) in enumerate(zip(clock_times, source_indices)):
+                frame = frames[source_index]
+                if args.rotate:
+                    fraction = index / max(movie_count - 1, 1)
+                    ax.view_init(elev=args.elev,
+                                 azim=args.azim + args.rotation_deg * fraction)
                 if scatter is not None:
                     scatter.remove()
                 scatter = ax.scatter(*frame.positions.T, c=frame.energies,
                                      cmap=args.energy_cmap, norm=norm, s=args.point_size,
                                      alpha=args.alpha, linewidths=0, depthshade=False)
-                status.set_text("t = {:.6g} ps · step {} · {} atoms".format(
-                    frame.time, frame.step, len(frame.energies)))
+                status.set_text("t = {:{width}.1f} fs".format(clock_time * 1000, width=time_width))
                 writer.grab_frame()
-                if index % 100 == 0 or index == len(frames) - 1:
-                    print("Rendered frame {}/{}".format(index + 1, len(frames)), file=sys.stderr)
+                if index % 100 == 0 or index == movie_count - 1:
+                    print("Rendered frame {}/{}".format(index + 1, movie_count), file=sys.stderr)
     finally:
         plt.close(fig)
 
@@ -311,12 +398,22 @@ def parse_args(argv=None):
     parser.add_argument("--md-end-step", type=int, help="last physical MD step, inclusive")
     parser.add_argument("--threshold-ev", type=float, default=10.0, help="strict KE cutoff (default: 10)")
     parser.add_argument("--ke-column", default="c_myKE")
+    pka = parser.add_mutually_exclusive_group()
+    pka.add_argument("--pka-position", type=float, nargs=3, metavar=("X", "Y", "Z"),
+                     help="original PKA position in trajectory coordinates (Å)")
+    pka.add_argument("--pka-initial-dump", type=Path,
+                     help="initial-state LAMMPS dump containing the PKA atom")
+    parser.add_argument("--pka-id", type=int, help="atom ID to read from --pka-initial-dump")
     parser.add_argument("--time-min-ps", type=float, default=0.0)
     parser.add_argument("--time-max-ps", type=float)
     parser.add_argument("--frame-stride", type=int, default=1, help="keep every Nth frame for both plots")
     parser.add_argument("--animation-format", choices=("mp4", "gif"), default="mp4")
     parser.add_argument("--ffmpeg", type=Path, help="ffmpeg executable, if absent from PATH")
-    parser.add_argument("--fps", type=float, default=30.0, help="saved frames per playback second")
+    parser.add_argument("--fps", type=float, default=30.0, help="movie frames per playback second")
+    parser.add_argument("--playback", choices=("frames", "physical"), default="frames",
+                        help="one movie frame per snapshot, or uniformly advancing MD time")
+    parser.add_argument("--ps-per-second", type=float, default=0.1,
+                        help="MD ps per video second with --playback physical (default: 0.1)")
     parser.add_argument("--energy-min-ev", type=float, help="color scale minimum (default: threshold)")
     parser.add_argument("--energy-max-ev", type=float, help="color scale maximum (default: global maximum)")
     parser.add_argument("--time-cmap", default="viridis")
@@ -325,12 +422,17 @@ def parse_args(argv=None):
     parser.add_argument("--alpha", type=float, default=0.8)
     parser.add_argument("--elev", type=float, default=20.0)
     parser.add_argument("--azim", type=float, default=-60.0)
+    parser.add_argument("--rotate", action="store_true",
+                        help="orbit camera around the fixed plot center during animation")
+    parser.add_argument("--rotation-deg", type=float, default=180.0,
+                        help="total azimuth sweep with --rotate (default: 180; negative reverses direction)")
     parser.add_argument("--full-box", action="store_true", help="show full MD box instead of energetic-atom extent")
     parser.add_argument("--title", default="Collision cascade")
     parser.add_argument("--dpi", type=int, default=120)
     args = parser.parse_args(argv)
     for name in ("threshold_ev", "time_min_ps", "time_max_ps", "timestep_ps", "fps",
-                 "energy_min_ev", "energy_max_ev", "point_size", "alpha", "elev", "azim"):
+                 "energy_min_ev", "energy_max_ev", "point_size", "alpha", "elev", "azim",
+                 "rotation_deg", "ps_per_second"):
         value = getattr(args, name)
         if value is not None and not math.isfinite(value):
             parser.error("--{} must be finite".format(name.replace("_", "-")))
@@ -343,6 +445,14 @@ def parse_args(argv=None):
         parser.error("stride, dpi, fps and point size must be positive; alpha must be in (0, 1]")
     if args.timestep_ps is not None and args.timestep_ps <= 0:
         parser.error("--timestep-ps must be positive")
+    if args.ps_per_second <= 0:
+        parser.error("--ps-per-second must be positive")
+    if args.pka_position is not None and not all(math.isfinite(v) for v in args.pka_position):
+        parser.error("--pka-position coordinates must be finite")
+    if (args.pka_initial_dump is None) != (args.pka_id is None):
+        parser.error("--pka-initial-dump and --pka-id must be supplied together")
+    if args.pka_id is not None and args.pka_id < 1:
+        parser.error("--pka-id must be positive")
     return args
 
 
@@ -351,8 +461,9 @@ def main(argv=None):
     import matplotlib
     matplotlib.use("Agg")
     try:
+        resolve_pka_position(args)
         frames = load_frames(args)
-        limits = plot_limits(frames, args.full_box)
+        limits = plot_limits(frames, args.full_box, args.pka_position)
         args.output_prefix.parent.mkdir(parents=True, exist_ok=True)
         if not args.animation_only:
             path = Path(str(args.output_prefix) + "_time.png")
