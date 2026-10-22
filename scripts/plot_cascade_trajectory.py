@@ -279,16 +279,23 @@ def make_axes(args, limits, subtitle):
     return fig, ax
 
 
-def render_static(frames, args, limits, path):
-    import matplotlib.pyplot as plt
+def time_exposure_data(frames, args):
+    """Return all qualifying saved positions, their times in fs, and one scale."""
     from matplotlib.colors import Normalize
 
-    fig, ax = make_axes(args, limits, "Time exposure · $E_\\mathrm{kin} > %g$ eV" % args.threshold_ev)
     positions = np.concatenate([f.positions for f in frames])
     times = np.concatenate([np.full(len(f.energies), f.time * 1000) for f in frames])
     low = args.time_min_ps * 1000
     high = (args.time_max_ps if args.time_max_ps is not None else frames[-1].time) * 1000
     norm = Normalize(vmin=low, vmax=high if high > low else low + 1e-6)
+    return positions, times, norm
+
+
+def render_static(frames, args, limits, path):
+    import matplotlib.pyplot as plt
+
+    fig, ax = make_axes(args, limits, "Time exposure · $E_\\mathrm{kin} > %g$ eV" % args.threshold_ev)
+    positions, times, norm = time_exposure_data(frames, args)
     points = ax.scatter(*positions.T, c=times, cmap=args.time_cmap, norm=norm,
                         s=args.point_size, alpha=args.alpha, linewidths=0,
                         depthshade=False, rasterized=True)
@@ -315,6 +322,10 @@ def animation_timeline(frames, args):
     intervals = np.nextafter((end - start) / interval, np.inf)
     count = int(math.floor(intervals)) + 1
     clock_times = np.minimum(start + np.arange(count) * interval, end)
+    if args.cumulative and clock_times[-1] < saved_times[-1]:
+        # Cover the last input snapshot without revealing future points or
+        # shortening the last interval and breaking proportional playback.
+        clock_times = np.append(clock_times, start + count * interval)
     indices = np.searchsorted(saved_times, clock_times, side="right") - 1
     return clock_times, indices
 
@@ -342,22 +353,35 @@ def render_animation(frames, args, limits, path):
                                         extra_args=["-pix_fmt", "yuv420p", "-crf", "20"])
     else:
         writer = animation.PillowWriter(fps=args.fps)
-    maximum = max(float(f.energies.max()) for f in frames if len(f.energies))
-    minimum = min(float(f.energies.min()) for f in frames if len(f.energies))
-    vmin = args.energy_min_ev if args.energy_min_ev is not None else args.threshold_ev
-    vmax = args.energy_max_ev if args.energy_max_ev is not None else maximum
-    if vmin <= 0 or vmax <= vmin:
-        raise ValueError("logarithmic energy scale requires 0 < energy minimum < maximum; "
-                         "set --energy-min-ev/--energy-max-ev")
-    norm = LogNorm(vmin=vmin, vmax=vmax, clip=True)
-    fig, ax = make_axes(args, limits, "$E_\\mathrm{kin} > %g$ eV" % args.threshold_ev)
+    if args.cumulative:
+        positions, times, norm = time_exposure_data(frames, args)
+        # Prefix lengths include every retained input snapshot, even those
+        # skipped by physical-time movie sampling. Held snapshots add no copies.
+        point_ends = np.cumsum([len(frame.positions) for frame in frames])
+        cmap = args.time_cmap
+        colorbar_label = "MD time (fs)"
+        extend = "neither"
+        subtitle = "Cumulative · $E_\\mathrm{kin} > %g$ eV" % args.threshold_ev
+    else:
+        maximum = max(float(f.energies.max()) for f in frames if len(f.energies))
+        minimum = min(float(f.energies.min()) for f in frames if len(f.energies))
+        vmin = args.energy_min_ev if args.energy_min_ev is not None else args.threshold_ev
+        vmax = args.energy_max_ev if args.energy_max_ev is not None else maximum
+        if vmin <= 0 or vmax <= vmin:
+            raise ValueError("logarithmic energy scale requires 0 < energy minimum < maximum; "
+                             "set --energy-min-ev/--energy-max-ev")
+        norm = LogNorm(vmin=vmin, vmax=vmax, clip=True)
+        cmap = args.energy_cmap
+        colorbar_label = "Kinetic energy (eV)"
+        extend = {(False, False): "neither", (True, False): "min",
+                  (False, True): "max", (True, True): "both"}[(vmin > minimum, vmax < maximum)]
+        subtitle = "$E_\\mathrm{kin} > %g$ eV" % args.threshold_ev
+    fig, ax = make_axes(args, limits, subtitle)
     scatter = None
-    scale = mpl.cm.ScalarMappable(norm=norm, cmap=args.energy_cmap)
+    scale = mpl.cm.ScalarMappable(norm=norm, cmap=cmap)
     scale.set_array([])
-    extend = {(False, False): "neither", (True, False): "min",
-              (False, True): "max", (True, True): "both"}[(vmin > minimum, vmax < maximum)]
     fig.colorbar(scale, ax=ax, shrink=0.68, pad=0.08,
-                 label="Kinetic energy (eV)", extend=extend)
+                 label=colorbar_label, extend=extend)
     # Fixed decimal precision, padding and monospaced digits keep the label
     # width constant even as time crosses powers of ten.
     time_width = len("{:.1f}".format(float(np.max(clock_times)) * 1000))
@@ -372,8 +396,13 @@ def render_animation(frames, args, limits, path):
                                  azim=args.azim + args.rotation_deg * fraction)
                 if scatter is not None:
                     scatter.remove()
-                scatter = ax.scatter(*frame.positions.T, c=frame.energies,
-                                     cmap=args.energy_cmap, norm=norm, s=args.point_size,
+                if args.cumulative:
+                    end = point_ends[source_index]
+                    frame_positions, frame_colors = positions[:end], times[:end]
+                else:
+                    frame_positions, frame_colors = frame.positions, frame.energies
+                scatter = ax.scatter(*frame_positions.T, c=frame_colors,
+                                     cmap=cmap, norm=norm, s=args.point_size,
                                      alpha=args.alpha, linewidths=0, depthshade=False)
                 status.set_text("t = {:{width}.1f} fs".format(clock_time * 1000, width=time_width))
                 writer.grab_frame()
@@ -407,6 +436,8 @@ def parse_args(argv=None):
     parser.add_argument("--time-min-ps", type=float, default=0.0)
     parser.add_argument("--time-max-ps", type=float)
     parser.add_argument("--frame-stride", type=int, default=1, help="keep every Nth frame for both plots")
+    parser.add_argument("--cumulative", action="store_true",
+                        help="retain all earlier qualifying positions, colored by MD time like the static PNG")
     parser.add_argument("--animation-format", choices=("mp4", "gif"), default="mp4")
     parser.add_argument("--ffmpeg", type=Path, help="ffmpeg executable, if absent from PATH")
     parser.add_argument("--fps", type=float, default=30.0, help="movie frames per playback second")
@@ -470,7 +501,8 @@ def main(argv=None):
             render_static(frames, args, limits, path)
             print("Wrote {}".format(path))
         if not args.static_only:
-            path = Path(str(args.output_prefix) + "_energy." + args.animation_format)
+            suffix = "_cumulative." if args.cumulative else "_energy."
+            path = Path(str(args.output_prefix) + suffix + args.animation_format)
             render_animation(frames, args, limits, path)
             print("Wrote {}".format(path))
     except (OSError, ValueError, RuntimeError) as exc:
