@@ -31,6 +31,7 @@ import argparse
 import logging
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -67,6 +68,28 @@ def _minimum_image_distance(positions, reference, box_lengths):
     return np.linalg.norm(delta, axis=1)
 
 
+def _lammps_box(cell):
+    """Return the LAMMPS dump header suffix and box rows for an OVITO cell."""
+    matrix = np.asarray(cell[...])
+    edges = matrix[:, :3]
+    origin = matrix[:, 3]
+    lengths = edges.diagonal()
+    boundaries = " ".join("pp" if periodic else "ff" for periodic in cell.pbc)
+
+    if np.any(np.tril(edges, -1)) or np.any(lengths <= 0):
+        return f"abc origin {boundaries}", np.column_stack((edges.T, origin))
+
+    bounds = np.column_stack((origin, origin + lengths))
+    xy, xz, yz = edges[0, 1], edges[0, 2], edges[1, 2]
+    if xy or xz or yz:
+        # Restricted triclinic dumps store the bounds of the enclosing box.
+        bounds[0] += [min(0, xy, xz, xy + xz), max(0, xy, xz, xy + xz)]
+        bounds[1] += [min(0, yz), max(0, yz)]
+        return f"xy xz yz {boundaries}", np.column_stack((bounds, [xy, xz, yz]))
+
+    return boundaries, bounds
+
+
 def write_lammps_dump(
     filepath,
     atom_ids,
@@ -76,6 +99,9 @@ def write_lammps_dump(
     box_bounds,
     extra_columns=None,
     extra_names=None,
+    *,
+    box_header="pp pp pp",
+    precision=6,
 ):
     """
     Write atoms to a LAMMPS dump file.
@@ -93,13 +119,24 @@ def write_lammps_dump(
     timestep : int
         Simulation timestep.
     box_bounds : np.ndarray
-        (3, 2) array ``[[xlo, xhi], [ylo, yhi], [zlo, zhi]]``.
+        Three rows of box bounds, including any triclinic cell data.
     extra_columns : list of np.ndarray, optional
-        Additional per-atom data columns.
+        Additional per-atom data columns. Integer arrays are written as integers.
     extra_names : list of str, optional
         Header names for the extra columns.
+    box_header : str
+        Boundary flags and any triclinic keywords for ``ITEM: BOX BOUNDS``.
+    precision : int
+        Significant digits for floating-point atom data.
     """
     n_atoms = len(atom_ids)
+    atom_format = f".{precision}g"
+    box_format = f".{max(15, precision)}g"
+    extra_columns = extra_columns or ()
+    extra_formats = [
+        "d" if np.issubdtype(np.asarray(col).dtype, np.integer) else atom_format
+        for col in extra_columns
+    ]
 
     col_header = "ITEM: ATOMS id type x y z"
     if extra_names:
@@ -108,22 +145,22 @@ def write_lammps_dump(
     with open(filepath, "w") as f:
         f.write(f"ITEM: TIMESTEP\n{timestep}\n")
         f.write(f"ITEM: NUMBER OF ATOMS\n{n_atoms}\n")
-        f.write("ITEM: BOX BOUNDS pp pp pp\n")
-        for dim in range(3):
-            f.write(f"{box_bounds[dim, 0]:.15g} {box_bounds[dim, 1]:.15g}\n")
+        f.write(f"ITEM: BOX BOUNDS {box_header}\n")
+        for row in box_bounds:
+            f.write(" ".join(format(value, box_format) for value in row) + "\n")
         f.write(f"{col_header}\n")
 
         for i in range(n_atoms):
             parts = [
                 f"{int(atom_ids[i])}",
                 f"{int(atom_types[i])}",
-                f"{positions[i, 0]:.6g}",
-                f"{positions[i, 1]:.6g}",
-                f"{positions[i, 2]:.6g}",
+                format(positions[i, 0], atom_format),
+                format(positions[i, 1], atom_format),
+                format(positions[i, 2], atom_format),
             ]
-            if extra_columns:
-                for col in extra_columns:
-                    parts.append(f"{col[i]:.6g}")
+            parts.extend(
+                format(col[i], fmt) for col, fmt in zip(extra_columns, extra_formats)
+            )
             f.write(" ".join(parts) + "\n")
 
 
@@ -140,17 +177,21 @@ def analyze_defects(
     write_dump_files: bool = True,
     return_data: bool = False,
     as_dataframe: bool = False,
+    *,
+    write_dumbbells: bool = True,
 ) -> dict:
     """
     Perform Wigner-Seitz defect analysis using OVITO.
 
     Compares a displaced atomic configuration against a reference lattice to
-    identify vacancies and self-interstitial atoms (SIAs).  Produces the same
-    three output files as ``cedar -defect``:
+    identify vacancies and self-interstitial atoms (SIAs). It writes the
+    following dumps by default.
 
     * ``vac.dump``      – vacancy lattice-site positions
     * ``sia.dump``      – interstitial atom positions (from the displaced config)
     * ``sia_site.dump`` – lattice-site positions that gained extra atoms
+    * ``dumbbell.dump`` – displaced positions of all atoms in multiply occupied
+      sites, with their reference ``site_id`` and ``occupancy``
 
     Parameters
     ----------
@@ -163,12 +204,14 @@ def analyze_defects(
     output_prefix : str
         Prefix for output filenames (e.g. ``"cascade_001_"``).
     write_dump_files : bool
-        If True, write vac.dump, sia.dump, sia_site.dump.
+        If True, write the dump files.
     return_data : bool
         If True, include defect data arrays in the return dictionary.
     as_dataframe : bool
         If True *and* ``return_data=True``, return pandas DataFrames
         instead of NumPy arrays.
+    write_dumbbells : bool
+        If True and *write_dump_files* is True, write ``dumbbell.dump``.
 
     Returns
     -------
@@ -178,6 +221,8 @@ def analyze_defects(
             ``box_bounds`` (3×2 ndarray).
         When *write_dump_files*:
             ``vac_file``, ``sia_file``, ``sia_site_file``.
+        When ``dumbbell.dump`` is written:
+            ``dumbbell_file``.
         When *return_data*:
             ``vac_data``, ``sia_data``, ``sia_site_data``
             (NumPy structured arrays or pandas DataFrames).
@@ -305,7 +350,8 @@ def analyze_defects(
     # atom closest to the reference-site position (minimum-image
     # convention) is treated as occupant and the rest as interstitials.
     # ==================================================================
-    multi_occ_site_ids = np.unique(site_ids_disp[occ_disp > 1])
+    multi_occ_mask = occ_disp > 1
+    multi_occ_site_ids = np.unique(site_ids_disp[multi_occ_mask])
     sia_atom_indices: List[int] = []
 
     for site_id in multi_occ_site_ids:
@@ -416,6 +462,36 @@ def analyze_defects(
         result["vac_file"] = vac_file
         result["sia_file"] = sia_file
         result["sia_site_file"] = sia_site_file
+
+        if write_dumbbells:
+            dumbbell_file = output_dir / f"{prefix}dumbbell.dump"
+            logger.info(
+                "Writing %s  (%d atoms)", dumbbell_file,
+                np.count_nonzero(multi_occ_mask),
+            )
+            dumbbell_extra = [arr[multi_occ_mask] for arr in extra_arrays]
+            dumbbell_extra.extend(
+                (site_ids_disp[multi_occ_mask], occ_disp[multi_occ_mask])
+            )
+            box_header, box_rows = _lammps_box(data_disp.cell)
+
+            # Publish the file only after writing all occupants.
+            with TemporaryDirectory(dir=dumbbell_file.parent) as temp_dir:
+                temp_file = Path(temp_dir) / dumbbell_file.name
+                write_lammps_dump(
+                    temp_file,
+                    ids_disp[multi_occ_mask],
+                    types_disp[multi_occ_mask],
+                    positions_disp[multi_occ_mask],
+                    timestep,
+                    box_rows,
+                    extra_columns=dumbbell_extra,
+                    extra_names=[*extra_names, "site_id", "occupancy"],
+                    box_header=box_header,
+                    precision=17,
+                )
+                temp_file.replace(dumbbell_file)
+            result["dumbbell_file"] = str(dumbbell_file)
 
     # --- Return data arrays ---
     if return_data:
@@ -733,7 +809,12 @@ def main(argv=None):
     parser.add_argument(
         "--no-dump-files",
         action="store_true",
-        help="Skip writing vac.dump / sia.dump / sia_site.dump.",
+        help="Skip writing all defect dumps.",
+    )
+    parser.add_argument(
+        "--no-dumbbells",
+        action="store_true",
+        help="Skip writing dumbbell.dump.",
     )
     parser.add_argument(
         "--visualize",
@@ -790,6 +871,7 @@ def main(argv=None):
         write_dump_files=write_dumps,
         return_data=need_data,
         as_dataframe=False,
+        write_dumbbells=not args.no_dumbbells,
     )
 
     # Summary

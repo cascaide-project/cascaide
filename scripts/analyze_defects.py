@@ -51,6 +51,9 @@ DEFAULT_OUTPUT_BASE_DIR = (
     "/flare/Cascaide/romano/defect_analysis/sc80_50keV_pka1"
 )
 
+_LEGACY_DUMP_NAMES = ("vac.dump", "sia.dump", "sia_site.dump")
+_OVITO_DUMP_NAMES = (*_LEGACY_DUMP_NAMES, "dumbbell.dump")
+
 
 # ---------------------------------------------------------------------------
 # Cascade discovery
@@ -706,7 +709,8 @@ def load_config(config_path):
 #   "error": str or None
 
 
-def _run_ovito(reference, displaced, output_dir, output_prefix=""):
+def _run_ovito(reference, displaced, output_dir, output_prefix="", *,
+               write_dumbbells=True):
     """Run OVITO Wigner-Seitz defect analysis on a single cascade."""
     from ovito_defect_analysis import analyze_defects
 
@@ -728,6 +732,7 @@ def _run_ovito(reference, displaced, output_dir, output_prefix=""):
             output_prefix=output_prefix,
             write_dump_files=True,
             return_data=False,
+            write_dumbbells=write_dumbbells,
         )
         return {
             "success": True,
@@ -773,7 +778,7 @@ def _run_cedar(reference, displaced, output_dir, output_prefix="",
 
         if result["success"]:
             # Move and rename output files
-            for base_name in ("vac.dump", "sia.dump", "sia_site.dump"):
+            for base_name in _LEGACY_DUMP_NAMES:
                 src = Path(tmpdir) / base_name
                 if src.exists():
                     dst = output_dir / f"{output_prefix}{base_name}"
@@ -787,9 +792,13 @@ def _run_cedar(reference, displaced, output_dir, output_prefix="",
 # ---------------------------------------------------------------------------
 
 
-def _worker_ovito(reference, displaced, output_dir, output_prefix):
+def _worker_ovito(reference, displaced, output_dir, output_prefix, *,
+                  write_dumbbells=True):
     """Top-level worker for OVITO backend (must be picklable)."""
-    return _run_ovito(reference, displaced, output_dir, output_prefix)
+    return _run_ovito(
+        reference, displaced, output_dir, output_prefix,
+        write_dumbbells=write_dumbbells,
+    )
 
 
 def _worker_cedar(reference, displaced, output_dir, output_prefix,
@@ -893,12 +902,16 @@ def _read_dump_atom_count(filepath):
     return None
 
 
-def _should_skip(task, skip_existing):
-    """Check whether this task's output already exists."""
+def _should_skip(task, skip_existing, *, backend="ovito", write_dumbbells=True):
+    """Check whether the output files needed to reuse this task exist."""
     if not skip_existing:
         return False
     out_dir = Path(task["output_dir"])
-    return (out_dir / f"{task['output_prefix']}vac.dump").exists()
+    prefix = task["output_prefix"]
+    if backend == "cedar":
+        return (out_dir / f"{prefix}vac.dump").exists()
+    dump_names = _OVITO_DUMP_NAMES if write_dumbbells else _LEGACY_DUMP_NAMES
+    return all((out_dir / f"{prefix}{name}").is_file() for name in dump_names)
 
 
 # ---------------------------------------------------------------------------
@@ -907,7 +920,7 @@ def _should_skip(task, skip_existing):
 
 
 def run_tasks(tasks, backend, parallel, reference, cedar_executable=None,
-              skip_existing=False):
+              skip_existing=False, *, write_dumbbells=True):
     """
     Execute a list of analysis tasks and return results.
 
@@ -925,6 +938,8 @@ def run_tasks(tasks, backend, parallel, reference, cedar_executable=None,
         Path to cedar binary (Cedar backend only).
     skip_existing : bool
         Whether to skip tasks whose output already exists.
+    write_dumbbells : bool
+        Whether to write and expect dumbbell dumps with the OVITO backend.
 
     Returns
     -------
@@ -938,6 +953,11 @@ def run_tasks(tasks, backend, parallel, reference, cedar_executable=None,
     failed_count = 0
     skipped_count = 0
     results_log = []
+    dump_names = (
+        _OVITO_DUMP_NAMES
+        if backend == "ovito" and write_dumbbells
+        else _LEGACY_DUMP_NAMES
+    )
 
     start_time = datetime.now()
 
@@ -950,7 +970,9 @@ def run_tasks(tasks, backend, parallel, reference, cedar_executable=None,
         future_to_task = {}
 
         for task in tasks:
-            if _should_skip(task, skip_existing):
+            if _should_skip(
+                task, skip_existing, backend=backend, write_dumbbells=write_dumbbells
+            ):
                 skipped_count += 1
                 processed += 1
                 prefix = task["output_prefix"]
@@ -980,7 +1002,7 @@ def run_tasks(tasks, backend, parallel, reference, cedar_executable=None,
                     "error": None if counts_ok else "",
                     "output_files": [
                         f"{prefix}{name}"
-                        for name in ("vac.dump", "sia.dump", "sia_site.dump")
+                        for name in dump_names
                     ] if counts_ok else [],
                 })
                 cid = task["cascade_id"]
@@ -999,6 +1021,7 @@ def run_tasks(tasks, backend, parallel, reference, cedar_executable=None,
                     task["displaced"],
                     task["output_dir"],
                     task["output_prefix"],
+                    write_dumbbells=write_dumbbells,
                 )
             else:
                 future = executor.submit(
@@ -1040,8 +1063,7 @@ def run_tasks(tasks, backend, parallel, reference, cedar_executable=None,
             prefix = task["output_prefix"]
             output_files = []
             if result["success"]:
-                for name in ("vac.dump", "sia.dump", "sia_site.dump"):
-                    output_files.append(f"{prefix}{name}")
+                output_files = [f"{prefix}{name}" for name in dump_names]
 
             results_log.append({
                 "cascade_id": task["cascade_id"],
@@ -1335,6 +1357,11 @@ def main(argv=None):
 
     # Output options
     parser.add_argument(
+        "--no-dumbbells",
+        action="store_true",
+        help="Skip writing dumbbell.dump with the OVITO backend.",
+    )
+    parser.add_argument(
         "--summary-csv",
         default=None,
         help="Write per-cascade defect counts to this CSV file.",
@@ -1391,6 +1418,7 @@ def main(argv=None):
     skip_existing = (
         args.skip_existing if args.skip_existing is not None else cfg_skip
     )
+    write_dumbbells = not args.no_dumbbells
 
     # Validate cedar prerequisites once
     if backend == "cedar" and not args.dry_run:
@@ -1459,9 +1487,11 @@ def main(argv=None):
         print(f"{'─' * 80}")
 
         if args.dry_run:
-            id_fmt = _id_format(len(cascades))
             for task in tasks:
-                skip = _should_skip(task, skip_existing)
+                skip = _should_skip(
+                    task, skip_existing, backend=backend,
+                    write_dumbbells=write_dumbbells,
+                )
                 status = "[SKIP]" if skip else "[DRY RUN]"
                 print(
                     f"  {status} #{task['cascade_id']:{len(str(len(cascades)))}d}"
@@ -1478,6 +1508,7 @@ def main(argv=None):
             reference=reference,
             cedar_executable=args.cedar_executable,
             skip_existing=skip_existing,
+            write_dumbbells=write_dumbbells,
         )
 
         # Tag results with dataset name
