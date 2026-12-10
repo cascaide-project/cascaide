@@ -1,0 +1,28 @@
+#!/bin/bash -l
+#PBS -N defect-analysis
+#PBS -A Cascaide
+#PBS -q capacity
+#PBS -l select=1
+#PBS -l walltime=04:00:00
+#PBS -l filesystems=home:flare
+#PBS -j oe
+
+set -e
+
+cd ~/flare/romano/defect_analysis
+module load frameworks
+source ../software/cascaide/venv/bin/activate
+
+python ../software/cascaide/scripts/analyze_defects.py \
+  --config datasets_2026_04.yaml \
+  > "analysis_${PBS_JOBID}.log" 2>&1
+
+archive="defect_files_${PBS_JOBID}.tar.gz"
+temp_archive=$(mktemp ".${archive}.XXXXXX")
+trap 'rm -f -- "$temp_archive"' EXIT
+
+tar -czf "$temp_archive" \
+  0-10keV/ 10-30keV/ 30-50keV/ 50-70keV/ 70-100keV/ \
+  100-150keV/ 150-200keV/ 200-250keV/ 250-300keV/ \
+  datasets_2026_04.yaml README.md
+mv -- "$temp_archive" "$archive"
