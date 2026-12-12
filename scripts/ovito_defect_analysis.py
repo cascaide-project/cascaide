@@ -90,6 +90,13 @@ def _lammps_box(cell):
     return boundaries, bounds
 
 
+def _format_dump_value(value, format_spec):
+    if format_spec is not None:
+        return format(value, format_spec)
+    formatted = repr(float(value))
+    return formatted[:-2] if formatted.endswith(".0") else formatted
+
+
 def write_lammps_dump(
     filepath,
     atom_ids,
@@ -126,12 +133,16 @@ def write_lammps_dump(
         Header names for the extra columns.
     box_header : str
         Boundary flags and any triclinic keywords for ``ITEM: BOX BOUNDS``.
-    precision : int
-        Significant digits for floating-point atom data.
+    precision : int or None
+        Significant digits for floating-point atom data. Use ``None`` to
+        write each floating-point value in its shortest round-trip form.
     """
     n_atoms = len(atom_ids)
-    atom_format = f".{precision}g"
-    box_format = f".{max(15, precision)}g"
+    if precision is None:
+        atom_format = box_format = None
+    else:
+        atom_format = f".{precision}g"
+        box_format = f".{max(15, precision)}g"
     extra_columns = extra_columns or ()
     extra_formats = [
         "d" if np.issubdtype(np.asarray(col).dtype, np.integer) else atom_format
@@ -147,19 +158,21 @@ def write_lammps_dump(
         f.write(f"ITEM: NUMBER OF ATOMS\n{n_atoms}\n")
         f.write(f"ITEM: BOX BOUNDS {box_header}\n")
         for row in box_bounds:
-            f.write(" ".join(format(value, box_format) for value in row) + "\n")
+            values = (_format_dump_value(value, box_format) for value in row)
+            f.write(" ".join(values) + "\n")
         f.write(f"{col_header}\n")
 
         for i in range(n_atoms):
             parts = [
                 f"{int(atom_ids[i])}",
                 f"{int(atom_types[i])}",
-                format(positions[i, 0], atom_format),
-                format(positions[i, 1], atom_format),
-                format(positions[i, 2], atom_format),
+                _format_dump_value(positions[i, 0], atom_format),
+                _format_dump_value(positions[i, 1], atom_format),
+                _format_dump_value(positions[i, 2], atom_format),
             ]
             parts.extend(
-                format(col[i], fmt) for col, fmt in zip(extra_columns, extra_formats)
+                _format_dump_value(col[i], fmt)
+                for col, fmt in zip(extra_columns, extra_formats)
             )
             f.write(" ".join(parts) + "\n")
 
@@ -488,7 +501,7 @@ def analyze_defects(
                     extra_columns=dumbbell_extra,
                     extra_names=[*extra_names, "site_id", "occupancy"],
                     box_header=box_header,
-                    precision=17,
+                    precision=None,
                 )
                 temp_file.replace(dumbbell_file)
             result["dumbbell_file"] = str(dumbbell_file)
