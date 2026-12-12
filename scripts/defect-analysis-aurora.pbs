@@ -6,16 +6,20 @@
 #PBS -l walltime=04:00:00
 #PBS -l filesystems=home:flare
 #PBS -j oe
+#PBS -M promano@anl.gov
 
 set -e
 
 cd ~/flare/romano/defect_analysis
-module load frameworks
-source ../software/cascaide/venv/bin/activate
+module load frameworks/2026.1.0
 
-python ../software/cascaide/scripts/analyze_defects.py \
-  --config datasets_2026_04.yaml \
-  > "analysis_${PBS_JOBID}.log" 2>&1
+# Avoid the framework library path, which conflicts with OVITO's OpenSSL dependencies.
+python_cmd=(env -u LD_LIBRARY_PATH ../software/cascaide/venv-py312/bin/python)
+{
+  "${python_cmd[@]}" -c 'from ovito.modifiers import WignerSeitzAnalysisModifier'
+  "${python_cmd[@]}" ../software/cascaide/scripts/analyze_defects.py \
+    --config datasets_2026_04.yaml
+} > "analysis_${PBS_JOBID}.log" 2>&1
 
 archive="defect_files_${PBS_JOBID}.tar.gz"
 temp_archive=$(mktemp ".${archive}.XXXXXX")
